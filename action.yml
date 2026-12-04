@@ -66,6 +66,25 @@ inputs:
     description: 'Automerge PR'
     required: false
     default: 'false'
+  contextFile:
+    description: 'Translation context sidecar, relative to the repository root. Default: <translationsFolder>/<lang>.context.json. In import mode the context sync runs only when this file exists.'
+    required: false
+  contextRetranslate:
+    description: 'What happens to existing translations when a note changes or a retranslate number goes up: flag (set contextFlag, keep the text), untranslate (mark as untranslated so a bot translates it again), or none'
+    required: false
+    default: 'flag'
+  contextFlag:
+    description: 'Loco flag set on translations when contextRetranslate is flag'
+    required: false
+    default: 'fuzzy'
+  contextDryRun:
+    description: 'Import mode: report what the context sync would change in Loco and write nothing. The import and the removed-key deletion are skipped too.'
+    required: false
+    default: 'false'
+  contextCheckOnly:
+    description: 'Only validate the context sidecar against the source file. Needs no Loco key. Use it in pull request checks.'
+    required: false
+    default: 'false'
   app-id:
     description: 'GitHub App ID (required for export mode)'
     required: false
@@ -79,11 +98,48 @@ runs:
     - name: Determine mode
       id: mode
       run: |
-        if [ -n "${{ inputs.locoWriteKey }}" ] && [ "${{ inputs.format }}" = "json" ]; then
+        if [ "${{ inputs.contextCheckOnly }}" = "true" ]; then
+          echo "mode=context-check" >> "$GITHUB_OUTPUT"
+        elif [ -n "${{ inputs.locoWriteKey }}" ] && [ "${{ inputs.format }}" = "json" ]; then
           echo "mode=import" >> "$GITHUB_OUTPUT"
         else
           echo "mode=export" >> "$GITHUB_OUTPUT"
         fi
+      shell: bash
+
+    - name: Detect existing checkout (context check)
+      if: steps.mode.outputs.mode == 'context-check'
+      id: context_checkout
+      run: |
+        # A second checkout would wipe untracked files (e.g. node_modules) from the calling job.
+        if [ -d "$GITHUB_WORKSPACE/.git" ]; then
+          echo "needed=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+        fi
+      shell: bash
+
+    - name: Checkout (context check)
+      if: steps.mode.outputs.mode == 'context-check' && steps.context_checkout.outputs.needed == 'true'
+      uses: actions/checkout@v4
+
+    - name: Translation context check
+      if: steps.mode.outputs.mode == 'context-check'
+      run: |
+        if echo "$langs" | grep -q ','; then
+          echo "Context check requires exactly one language in langs (e.g. en), got: $langs"
+          exit 1
+        fi
+        export sourceFile="$GITHUB_WORKSPACE/$translationsFolder/$langs.json"
+        if [ -n "$contextFileInput" ]; then
+          export contextFile="$GITHUB_WORKSPACE/$contextFileInput"
+        fi
+        node "$actionPath/scripts/TranslationsContext.mjs" check
+      env:
+        actionPath: ${{ github.action_path }}
+        langs: ${{ inputs.langs }}
+        translationsFolder: ${{ inputs.translationsFolder }}
+        contextFileInput: ${{ inputs.contextFile }}
       shell: bash
 
     - name: Validate export inputs
@@ -132,8 +188,34 @@ runs:
       if: steps.mode.outputs.mode == 'import'
       uses: actions/checkout@v4
 
-    - name: Translations Seed (import to Loco)
+    # Runs before the import, so a new key is created with its note and is never translated without context.
+    - name: Translation context sync (notes to Loco)
       if: steps.mode.outputs.mode == 'import'
+      run: |
+        export sourceFile="$GITHUB_WORKSPACE/$translationsFolder/$lang.json"
+        if [ -n "$contextFileInput" ]; then
+          export contextFile="$GITHUB_WORKSPACE/$contextFileInput"
+        else
+          export contextFile="$GITHUB_WORKSPACE/$translationsFolder/$lang.context.json"
+        fi
+        if [ ! -f "$contextFile" ]; then
+          echo "No translation context file at $contextFile. Skipping context sync."
+          exit 0
+        fi
+        node "$actionPath/scripts/TranslationsContext.mjs" sync
+      env:
+        actionPath: ${{ github.action_path }}
+        locoWriteKey: ${{ inputs.locoWriteKey }}
+        lang: ${{ steps.validate_import.outputs.lang }}
+        translationsFolder: ${{ inputs.translationsFolder }}
+        contextFileInput: ${{ inputs.contextFile }}
+        contextRetranslate: ${{ inputs.contextRetranslate }}
+        contextFlag: ${{ inputs.contextFlag }}
+        contextDryRun: ${{ inputs.contextDryRun }}
+      shell: bash
+
+    - name: Translations Seed (import to Loco)
+      if: steps.mode.outputs.mode == 'import' && inputs.contextDryRun != 'true'
       run: ${{ github.action_path }}/scripts/TranslationsSeed.ps1
       env:
         locoWriteKey: ${{ inputs.locoWriteKey }}
@@ -143,7 +225,7 @@ runs:
       shell: pwsh
 
     - name: Delete removed translations from Loco
-      if: steps.mode.outputs.mode == 'import' && inputs.deleteRemovedKeys == 'true' && github.event_name == 'push'
+      if: steps.mode.outputs.mode == 'import' && inputs.contextDryRun != 'true' && inputs.deleteRemovedKeys == 'true' && github.event_name == 'push'
       run: ${{ github.action_path }}/scripts/TranslationsDelete.ps1
       env:
         locoWriteKey: ${{ inputs.locoWriteKey }}

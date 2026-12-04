@@ -188,6 +188,70 @@ Deletion is skipped for manual runs because they do not contain a previous push 
 
 Loco deletes assets one at a time, so a failed run can be partially applied. Rerunning the push safely treats already-absent assets as deleted and retries transient API failures.
 
+### Optional translation context (notes for translators)
+
+Translators and translation bots only see the key and the source text, so short or ambiguous strings get the wrong meaning (for example "Sale" translated as a discount, not a transaction). Add a sidecar file next to the source file to give them context. The action writes each note to the `notes` field of the Loco asset.
+
+`<translationsFolder>/<lang>.context.json` (for example `localization/en.context.json`) uses the same keys as the source file. Only keys that need context have an entry:
+
+```json
+{
+  "Sale": { "note": "A completed customer transaction, not a discount" },
+  "Order_status": { "note": "Order state, e.g. Accepted or Rejected", "retranslate": 2 }
+}
+```
+
+There is nothing to enable. Import mode runs the context sync when the sidecar exists, **before** it imports the source file:
+
+| Key state | What the action does |
+|-----------|----------------------|
+| New key (not in Loco yet) | Creates the asset with the source text and the note, so it is translated with context from the start. The import then finds the asset in place. |
+| Existing key, same note | Nothing. |
+| Existing key, note added or changed | Updates the note and sends the existing translations back for retranslation, once. |
+| `retranslate` number is higher than the last applied one | Sends the existing translations back once, even if the note did not change. Use it to redo a bad translation. |
+
+Loco holds the state, so there is no state file: the note is compared with the note on the asset, and the last applied `retranslate` number is stored on the asset as the tag `retranslate-<n>`. A second run with no change writes nothing. Removing an entry from the sidecar leaves the note in Loco as it is.
+
+`contextRetranslate` sets how translations are sent back:
+
+- `flag` (default): sets the `contextFlag` flag (default `fuzzy`) on each existing translation. The text stays in Loco. A translator, or a bot task that is set to translate that flag, must process it.
+- `untranslate`: marks each existing translation as untranslated (history is kept), so a bot task that translates untranslated items translates it again with the note.
+- `none`: only updates notes and tags.
+
+In both `flag` and `untranslate` mode the translation is no longer in the `translated` state, so the export leaves the key out of the locale files until it is translated again.
+
+Things to know:
+
+- Add the sidecar path to the import workflow `paths`, so a change to the sidecar alone starts the workflow.
+- Run with `contextDryRun: 'true'` first. The run summary lists what would change and nothing is written to Loco: the source file import and the removed-key deletion are skipped too.
+- Loco sends `notes` to its AI model bots (Claude, Gemini, OpenAI) for each asset. The DeepL bot receives them only for single translations (the suggest feature), not for batch or scheduled runs.
+- The sidecar ends in `.json`. If your code or scripts read every `*.json` file in the folder as a locale, exclude `*.context.json` or set `contextFile` to a path outside the folder.
+
+```yaml
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'localization/en.json'
+      - 'localization/en.context.json'
+```
+
+#### Pull request check
+
+`contextCheckOnly: 'true'` validates the sidecar and does nothing else. It needs no Loco key. It fails when a sidecar key is missing from the source file (a renamed or removed key) or an entry is malformed. It uses the checkout of the calling job when there is one.
+
+```yaml
+      - name: Translation context check
+        uses: flipdishbytes/loco-translations@v1.11
+        with:
+          contextCheckOnly: 'true'
+          langs: en
+          translationsFolder: localization
+```
+
+The script also runs on its own: `sourceFile=localization/en.json node scripts/TranslationsContext.mjs check`.
+
 ---
 
 ## Inputs reference
@@ -207,6 +271,11 @@ Loco deletes assets one at a time, so a failed run can be partially applied. Rer
 | `caseSensetive` | — | Optional | Preserve distinct JSON keys that differ only by casing. Default `false` keeps the original conversion behaviour. |
 | `deleteRemovedKeys` | — | Optional | Delete Loco assets removed from the source JSON by the triggering push. Default `false`. |
 | `deleteMaxCount` | — | Optional | Maximum automatically removed assets processed in one run. Default `20`. |
+| `contextFile` | — | Optional | Translation context sidecar, relative to the repository root. Default `<translationsFolder>/<lang>.context.json`. The context sync runs only when the file exists. |
+| `contextRetranslate` | — | Optional | `flag` (default), `untranslate` or `none`. See **Optional translation context**. |
+| `contextFlag` | — | Optional | Flag set on translations in `flag` mode. Default `fuzzy`. |
+| `contextDryRun` | — | Optional | Report what the context sync would change and write nothing to Loco. The import and the removed-key deletion are skipped too. Default `false`. |
+| `contextCheckOnly` | — | — | Only validate the context sidecar (pull request check). Needs `langs` and `translationsFolder` only. Default `false`. |
 | `filesExtension` | Optional | — | JSON only. |
 | `languagePostfixInNames` | Optional | — | JSON only, default `false`. |
 | `reviewer` | Optional | — | PR reviewer. |
