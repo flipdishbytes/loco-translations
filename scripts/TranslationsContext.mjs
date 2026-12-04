@@ -60,6 +60,23 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const sameLocale = (a, b) => a.toLowerCase().replaceAll('_', '-') === b.toLowerCase().replaceAll('_', '-');
 const baseLanguage = (locale) => locale.toLowerCase().split(/[-_]/)[0];
 
+// Finds the project locale that Loco uses for a locale parameter such as the import's `locale`. Loco matches
+// loosely (https://localise.biz/help/developers/locales): "fr" finds "fr-FR" when that is the only French
+// locale of the project, and "en-GB" finds "en". Two equal candidates are no match.
+export const resolveProjectLocale = (requested, projectLocales) => {
+  const normalize = (code) => code.toLowerCase().replaceAll('_', '-');
+  const wanted = normalize(requested);
+  const exact = projectLocales.find(({ code }) => normalize(code) === wanted);
+  if (exact) return exact;
+  const narrower = projectLocales.filter(({ code }) => normalize(code).startsWith(`${wanted}-`));
+  if (narrower.length) return narrower.length === 1 ? narrower[0] : undefined;
+  for (let parts = wanted.split('-').slice(0, -1); parts.length; parts = parts.slice(0, -1)) {
+    const broader = projectLocales.find(({ code }) => normalize(code) === parts.join('-'));
+    if (broader) return broader;
+  }
+  return undefined;
+};
+
 // Reads the source text of a key. Supports the value format {"key": {"value": "..."}} and flat {"key": "..."}.
 export const sourceText = (value) => {
   if (isPlainObject(value) && 'value' in value) return String(value.value);
@@ -342,10 +359,18 @@ export const syncContext = async ({
     projectLocales ??= await client.listLocales();
     return projectLocales;
   };
+  // The code of the project locale that holds the text of the source file. `lang` can be less specific
+  // than the code in Loco ("fr" for "fr-FR"), so it is resolved the way Loco resolves it, once.
+  let fileLocaleCode;
+  const getFileLocaleCode = async () => {
+    if (!locale) return undefined;
+    fileLocaleCode ??= resolveProjectLocale(locale, await getProjectLocales())?.code ?? locale;
+    return fileLocaleCode;
+  };
   const fileIsInSourceLocale = async () => {
     if (!locale) return true;
     const sourceLocale = (await getProjectLocales()).find((projectLocale) => projectLocale.source || projectLocale.native);
-    return !sourceLocale || sameLocale(sourceLocale.code, locale);
+    return !sourceLocale || sameLocale(sourceLocale.code, await getFileLocaleCode());
   };
 
   // With a DeepL translator: translates the key in every locale where it has no translation, one request
@@ -459,7 +484,9 @@ export const syncContext = async ({
 
     // Read after the note is saved, so a translation completed against the old note is still sent back.
     const redo =
-      retranslate === 'none' ? [] : translationsToRedo(await client.getTranslations(key), retranslate, locale);
+      retranslate === 'none'
+        ? []
+        : translationsToRedo(await client.getTranslations(key), retranslate, await getFileLocaleCode());
     const locales = redo.map((translation) => translation.locale.code);
 
     if (!dryRun) {

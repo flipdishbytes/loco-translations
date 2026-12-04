@@ -4,7 +4,15 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { createDeeplTranslator, createLocoClient, main, sourceText, syncContext, validateContext } from './TranslationsContext.mjs';
+import {
+  createDeeplTranslator,
+  createLocoClient,
+  main,
+  resolveProjectLocale,
+  sourceText,
+  syncContext,
+  validateContext,
+} from './TranslationsContext.mjs';
 
 const API = 'https://loco.test/api';
 const KEY = 'test-write-key';
@@ -222,6 +230,17 @@ describe('syncContext', () => {
     assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'untranslated', fr: 'translated' });
   });
 
+  it('keeps the text of the source file when lang is less specific than the locale in Loco', async () => {
+    // The import with locale=fr goes to fr-FR, the only French locale of the project.
+    const loco = fakeLoco(
+      { Sale: { notes: 'Old', locales: { en: 'translated', de: 'translated', 'fr-FR': 'translated' } } },
+      { localeCodes: ['en', 'de', 'fr-FR'] },
+    );
+    await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr' });
+
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'untranslated', 'fr-FR': 'translated' });
+  });
+
   it('repairs a key that was added in another locale but did not get its note', async () => {
     // An earlier run stopped after the import and before the note was saved.
     const loco = fakeLoco({ Sale: { notes: '', locales: { en: 'untranslated', de: 'translated', fr: 'translated' } } });
@@ -423,6 +442,22 @@ describe('main', () => {
 
   it('sync needs the Loco key', async () => {
     assert.equal(await main(['sync'], { sourceFile: files({ Sale: { value: 'Sale' } }, { Sale: { note: 'A transaction' } }) }), 1);
+  });
+});
+
+describe('resolveProjectLocale', () => {
+  const locales = (...codes) => codes.map((code) => ({ code }));
+
+  it('matches a locale parameter the way Loco does', () => {
+    assert.equal(resolveProjectLocale('en_us', locales('en', 'en-US', 'de')).code, 'en-US');
+    assert.equal(resolveProjectLocale('en', locales('en', 'en-US', 'de')).code, 'en');
+    // Loose match: the only locale of that language.
+    assert.equal(resolveProjectLocale('fr', locales('en', 'fr-FR')).code, 'fr-FR');
+    // Two candidates are no match.
+    assert.equal(resolveProjectLocale('en', locales('en-GB', 'en-US')), undefined);
+    // Reverse match: the parameter is more specific than the project locale.
+    assert.equal(resolveProjectLocale('en-GB', locales('en', 'fr')).code, 'en');
+    assert.equal(resolveProjectLocale('it', locales('en', 'fr')), undefined);
   });
 });
 
