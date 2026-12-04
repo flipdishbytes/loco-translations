@@ -224,7 +224,7 @@ Things to know:
 
 - Add the sidecar path to the import workflow `paths`, so a change to the sidecar alone starts the workflow.
 - Run with `contextDryRun: 'true'` first. The run summary lists what would change and nothing is written to Loco: the source file import and the removed-key deletion are skipped too.
-- A note only helps when the translator can read it. See **How the notes reach the translation** below.
+- A note only helps when the translator can read it. See **Which bot reads the notes** below.
 - A new key gets its text in the `langs` locale. When that is the source locale of the Loco project, the asset and its note are created in one request. When it is another locale, the key is added the way the import adds it and the note is set straight after. A translation that a bot or a translator made in between is sent back the same way as for a changed note.
 - The text in the `langs` locale comes from your source file, so the sync never flags or clears it.
 - Known limit: a bot run that already read a key before its note was saved can still write a translation made without the note, after the sync has finished with that key. The sync cannot see that. If you find such a translation, raise `retranslate` for the key to send it back once more.
@@ -240,52 +240,29 @@ on:
       - 'localization/en.context.json'
 ```
 
-#### How the notes reach the translation
+#### Which bot reads the notes
 
-Notes are shown to human translators in the Loco editor. For automatic translation it depends on who translates:
+Notes are shown to human translators in the Loco editor. For automatic translation it depends on the bot, and each Loco project can use a different one. Check it in Loco: open the project, select the bots tab (robot icon), open each bot and look at its **Scheduled** tab.
 
-| Translator | Receives the note of each asset |
-|------------|---------------------------------|
-| DeepL bot in Loco | Only for single translations (the suggest button in the editor). Not in scheduled or bulk runs: Loco sends strings in batches and DeepL takes one context for a whole request. |
-| AI model bots in Loco: Claude, Gemini, OpenAI / ChatGPT | Yes, also in scheduled runs. Loco sends the `context` and `notes` of each asset with its text. |
-| Google Translate, Microsoft Translator bots in Loco | Not documented by Loco. Assume no. |
-| DeepL, called by this action (`deeplApiKey`) | Yes. One key per request, with the note as the DeepL `context`. |
+| Bot in Loco | Receives the note of each asset |
+|-------------|---------------------------------|
+| AI model bots: Claude, Gemini, OpenAI / ChatGPT | Yes. Loco sends the `context` and `notes` of each asset with its text. |
+| DeepL | Only for single translations (the suggest feature). Not in batch or scheduled runs, because DeepL takes one context for a whole request. In those runs the bot can send one text for all strings instead: its own **Custom text** or the project description (bot settings, context option). |
+| Google Translate, Microsoft Translator | Not documented by Loco. Assume no. |
 
-The action cannot start a bot or ask one for a single string: the Loco API has no endpoint for it, and Loco does not expose the bots of a project or the keys stored in them. There are two ways to get the notes used.
+The Loco API does not expose the bots of a project, so the action cannot check this. The run summary repeats this table in one line when it changes something.
 
-##### DeepL with context, from this action
+##### Set-up: one bot task that uses the notes
 
-Set `deeplApiKey`. It can be the same DeepL key the DeepL bot in Loco uses, saved as a secret in GitHub:
-
-```yaml
-- uses: flipdishbytes/loco-translations@v1.11
-  with:
-    locoWriteKey: ${{ secrets.LOCO_WRITE_KEY }}
-    deeplApiKey: ${{ secrets.DEEPL_API_KEY }}
-    # ... the import inputs as before
-```
-
-The context sync then also translates. For each key that has a note, and each locale where that key has no translation, it sends the source text to DeepL with the note as context and saves the result in Loco as the translation. That covers a new key, a key whose note changed (the default `contextRetranslate: 'untranslate'` clears its translations first) and a raised `retranslate` number. It happens in the same run, before the source file import, so the bots of the Loco project never see these keys as untranslated. Keys without a note are not touched and are translated by the Loco bots as before.
-
-- A key that is fully translated costs no DeepL request. Characters in the context are not billed by DeepL.
-- Placeholders such as `{name}`, `{{name}}` and `%s` are kept out of the translation and put back. A translation that comes back with different placeholders is not saved.
-- A locale in the language of the source file (for example `en-US` for `en`) is skipped. A regional variant DeepL does not have is sent as the base language, as the Loco bot does.
-- A failed DeepL request does not fail the run. It shows as a warning, the key stays untranslated in Loco, and the next run tries again. Until then a Loco bot may translate it without the note.
-- A dry run (`contextDryRun: 'true'`) asks DeepL and lists the translations in the run summary, and writes nothing to Loco. Use it to check what a note does before the first real run.
-- The tone and glossary settings of the Loco project are not applied to these translations.
-- DeepL describes its context as surrounding text, not as an instruction. Write the note as a description of what the string means ("A completed customer transaction"), not as a rule ("Do not translate as discount").
-
-##### An AI model bot in Loco
-
-Without a DeepL key, translation stays with the scheduled bot task of the Loco project, so that task must belong to a bot that reads notes:
+The action cannot start a bot: the Loco API has no endpoint for it. Translation stays with the scheduled bot task of the project, so that task must belong to a bot that reads notes. One task is enough:
 
 1. In Loco, give an AI model bot (Claude, Gemini or OpenAI) one scheduled task: from the source locale to all locales, status `Untranslated`.
 2. Remove or pause the scheduled tasks of every other bot that takes `Untranslated` strings (DeepL for example). Two tasks on the same strings race, and the first one to run wins.
 3. Keep `contextRetranslate` at its default, `untranslate`.
 
-A new key is untranslated, and a key whose note changed is made untranslated. The one task translates both, with the note.
+The flow is then the same for every string. The action saves the note. A new key is untranslated, and a key whose note changed is made untranslated. The one task translates both, with the note.
 
-If the scheduled bot of a project is DeepL and `deeplApiKey` is not set, the notes are saved but do not change the translations.
+If the scheduled bot of a project is DeepL, the notes are saved but do not change its translations.
 
 #### Pull request check
 
@@ -323,7 +300,6 @@ The script also runs on its own: `sourceFile=localization/en.json node scripts/T
 | `deleteMaxCount` | — | Optional | Maximum automatically removed assets processed in one run. Default `20`. |
 | `contextFile` | — | Optional | Translation context sidecar, relative to the repository root. Default `<translationsFolder>/<lang>.context.json`. The context sync runs only when the file exists. |
 | `contextRetranslate` | — | Optional | `untranslate` (default), `flag` or `none`. See **Optional translation context**. |
-| `deeplApiKey` | — | Optional | DeepL API key. Translates keys that have a note with DeepL, with the note as context. See **How the notes reach the translation**. |
 | `contextFlag` | — | Optional | Flag set on translations when `contextRetranslate` is `flag`. Default `fuzzy`. |
 | `contextDryRun` | — | Optional | Report what the context sync would change and write nothing to Loco. The import and the removed-key deletion are skipped too. Default `false`. |
 | `contextCheckOnly` | — | — | Only validate the context sidecar (pull request check). Needs `langs` and `translationsFolder` only. Default `false`. |
