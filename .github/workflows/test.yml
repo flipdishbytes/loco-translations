@@ -1,0 +1,25 @@
+name: flipdishbytes.loco-translations.test
+on:
+  pull_request: null
+  push:
+    branches:
+      - main
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # Plain git, with no marketplace action: workflows in this repository that use one fail at startup.
+      - name: Checkout
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.extraheader=AUTHORIZATION: basic ${auth}" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # Uses the Node.js that ships with the runner, the same one the action runs on.
+      - name: Script tests
+        run: node --version && node --test
