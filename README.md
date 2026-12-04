@@ -227,6 +227,7 @@ Things to know:
 - A note only helps when the translator can read it. See **Which bot reads the notes** below.
 - A new key gets its text in the `langs` locale. When that is the source locale of the Loco project, the asset and its note are created in one request. When it is another locale, the key is added the way the import adds it and the note is set straight after. A translation that a bot or a translator made in between is sent back the same way as for a changed note.
 - The text in the `langs` locale comes from your source file, so the sync never flags or clears it.
+- Known limit: a bot run that already read a key before its note was saved can still write a translation made without the note, after the sync has finished with that key. The sync cannot see that. If you find such a translation, raise `retranslate` for the key to send it back once more.
 - The sidecar ends in `.json`. If your code or scripts read every `*.json` file in the folder as a locale, exclude `*.context.json` or set `contextFile` to a path outside the folder.
 
 ```yaml
