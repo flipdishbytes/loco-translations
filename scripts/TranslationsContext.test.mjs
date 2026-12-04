@@ -29,12 +29,27 @@ const fakeLoco = (seed = {}) => {
 
   const fetchImpl = async (url, { method, headers, body }) => {
     assert.equal(headers.Authorization, `Loco ${KEY}`);
-    const path = decodeURIComponent(url.slice(API.length));
+    const [rawPath, query = ''] = url.slice(API.length).split('?');
+    const path = decodeURIComponent(rawPath);
     const form = Object.fromEntries(new URLSearchParams(headers['Content-Type']?.includes('form') ? body : ''));
-    if (method !== 'GET') writes.push(`${method} ${path}${body ? ` ${body}` : ''}`);
+    if (method !== 'GET') writes.push(`${method} ${path}${query ? `?${query}` : ''}${body ? ` ${body}` : ''}`);
 
     let match;
     if (method === 'GET' && path === '/assets') return json(200, [...assets.values()]);
+    if (method === 'GET' && path === '/locales') {
+      return json(200, [{ code: 'en', source: true }, { code: 'de' }, { code: 'fr' }]);
+    }
+    if (method === 'POST' && path === '/import/json') {
+      const params = new URLSearchParams(query);
+      assert.equal(params.get('index'), 'id');
+      assert.equal(params.get('ignore-existing'), 'true');
+      for (const id of Object.keys(JSON.parse(body))) {
+        if (assets.has(id)) continue;
+        assets.set(id, { id, notes: '', tags: [] });
+        translations.set(id, { en: 'untranslated', de: 'untranslated', fr: 'untranslated', [params.get('locale')]: 'translated' });
+      }
+      return json(200, { status: 200, message: 'ok' });
+    }
     if (method === 'POST' && path === '/assets') {
       if (assets.has(form.id)) return json(409, { status: 409, error: 'Duplicate asset ID' });
       assets.set(form.id, { id: form.id, notes: form.notes ?? '', tags: [] });
@@ -135,6 +150,35 @@ describe('syncContext', () => {
     assert.equal(results[0].action, 'created');
   });
 
+  it('creates a new key in one request when the file is in the source locale of the project', async () => {
+    const loco = fakeLoco();
+    await run(loco, { Sale: { note: 'A transaction' } }, { locale: 'EN' });
+    assert.deepEqual(loco.writes, ['POST /assets id=Sale&text=Sale&notes=A+transaction']);
+  });
+
+  it('puts the text of a new key in the file locale when that is not the source locale', async () => {
+    const loco = fakeLoco();
+    await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr' });
+
+    assert.deepEqual(loco.writes, [
+      'POST /import/json?index=id&locale=fr&ignore-existing=true {"Sale":"Sale"}',
+      'PATCH /assets/Sale.json {"notes":"Une transaction"}',
+    ]);
+    // The source locale of the project is not filled with text from another language.
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'untranslated', de: 'untranslated', fr: 'translated' });
+    assert.equal(loco.assets.get('Sale').notes, 'Une transaction');
+  });
+
+  it('repairs a key that was added in another locale but did not get its note', async () => {
+    // An earlier run stopped after the import and before the note was saved.
+    const loco = fakeLoco({ Sale: { notes: '', locales: { en: 'untranslated', de: 'translated', fr: 'translated' } } });
+    const results = await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr' });
+
+    assert.equal(loco.assets.get('Sale').notes, 'Une transaction');
+    assert.equal(loco.translations.get('Sale').de, 'fuzzy');
+    assert.equal(results[0].action, 'note-updated');
+  });
+
   it('records the retranslate number on a new key so it is not redone later', async () => {
     const loco = fakeLoco();
     await run(loco, { Sale: { note: 'A transaction', retranslate: 3 } });
@@ -190,6 +234,18 @@ describe('syncContext', () => {
     const loco = fakeLoco({ Sale: { notes: 'A transaction', tags: ['retranslate-5'] } });
     await run(loco, { Sale: { note: 'A transaction', retranslate: 4 } });
     assert.deepEqual(loco.writes, []);
+  });
+
+  it('reads the translations after the note is saved', async () => {
+    const loco = fakeLoco({ Sale: {} });
+    const order = [];
+    const fetchImpl = async (url, options) => {
+      if (options.method === 'PATCH') order.push('note saved');
+      if (options.method === 'GET' && url.includes('/translations/')) order.push('translations read');
+      return loco.fetchImpl(url, options);
+    };
+    await run({ ...loco, fetchImpl }, { Sale: { note: 'A transaction' } });
+    assert.deepEqual(order, ['note saved', 'translations read']);
   });
 
   it('finishes an asset that an earlier run left half done', async () => {

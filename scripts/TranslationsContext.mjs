@@ -25,6 +25,8 @@
 // Environment variables:
 //   sourceFile          Path to the source translation JSON (e.g. localization/en.json). Required.
 //   contextFile         Path to the sidecar. Default: sourceFile with ".json" replaced by ".context.json".
+//   lang                Locale of the source file (e.g. en), the same value the import uses. When it is not
+//                       the source locale of the Loco project, a new key gets its text in this locale.
 //   locoWriteKey        Loco full-access key. Required for sync.
 //   contextRetranslate  How to send translations back: "flag" (default), "untranslate" or "none".
 //                         flag         Sets contextFlag on each existing translation. The text stays in Loco.
@@ -48,6 +50,7 @@ const MAX_ATTEMPTS = 4;
 const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const normalizeNote = (note) => (note ?? '').replace(/\r\n?/g, '\n').trim();
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const sameLocale = (a, b) => a.toLowerCase().replaceAll('_', '-') === b.toLowerCase().replaceAll('_', '-');
 
 // Reads the source text of a key. Supports the value format {"key": {"value": "..."}} and flat {"key": "..."}.
 export const sourceText = (value) => {
@@ -153,6 +156,10 @@ export const createLocoClient = ({ apiUrl = DEFAULT_API_URL, key, fetchImpl = fe
 
   return {
     listAssets: () => request('GET', '/assets'),
+    listLocales: () => request('GET', '/locales'),
+    // The same request as the source file import: adds new keys in the given locale and skips existing ones.
+    importNew: (locale, entries) =>
+      request('POST', `/import/json?index=id&locale=${encodeURIComponent(locale)}&ignore-existing=true`, { json: entries }),
     // Not sent again after a server error, because a repeat could fail on the asset the first attempt created.
     createAsset: ({ id, text, notes }) =>
       request('POST', '/assets', { form: { id, text, ...(notes ? { notes } : {}) }, retryServerErrors: false }),
@@ -180,6 +187,7 @@ export const syncContext = async ({
   source,
   context,
   client,
+  locale,
   retranslate = 'flag',
   flag = 'fuzzy',
   tagPrefix = 'retranslate-',
@@ -195,6 +203,28 @@ export const syncContext = async ({
   const assets = new Map((await client.listAssets()).map((asset) => [asset.id, asset]));
   const results = [];
 
+  // POST /assets writes the text to the source locale of the Loco project. That is only correct when the
+  // source file is in that locale. The locales are read at most once, and only when a key must be created.
+  let projectLocales;
+  const fileIsInSourceLocale = async () => {
+    if (!locale) return true;
+    projectLocales ??= await client.listLocales();
+    const sourceLocale = projectLocales.find((projectLocale) => projectLocale.source || projectLocale.native);
+    return !sourceLocale || sameLocale(sourceLocale.code, locale);
+  };
+
+  const createWithNote = async (key, text, note) => {
+    if (await fileIsInSourceLocale()) {
+      // One request: the asset never exists without its note.
+      await client.createAsset({ id: key, text, notes: note });
+      return;
+    }
+    // The file is in another locale. Add the key the way the import does, so its text goes to that locale,
+    // then set the note. If the run stops between the two, the next run sees a different note and repairs it.
+    await client.importNew(locale, { [key]: text });
+    if (note) await client.setNotes(key, note);
+  };
+
   for (const [key, entry] of Object.entries(context)) {
     const asset = assets.get(key);
     const note = entry.note === undefined ? undefined : normalizeNote(entry.note);
@@ -202,7 +232,7 @@ export const syncContext = async ({
     if (!asset) {
       // New key: create it with the note before the import, so it is never translated without context.
       if (!dryRun) {
-        await client.createAsset({ id: key, text: sourceText(source[key]), notes: note });
+        await createWithNote(key, sourceText(source[key]), note);
         // There are no translations to redo yet, so the requested version counts as applied.
         if (entry.retranslate) await client.tagAsset(key, `${tagPrefix}${entry.retranslate}`);
       }
@@ -224,19 +254,23 @@ export const syncContext = async ({
       continue;
     }
 
-    const redo =
-      retranslate === 'none' ? [] : translationsToRedo(await client.getTranslations(key), retranslate);
-    const locales = redo.map((translation) => translation.locale.code);
-
     if (!dryRun) {
       // The pending tag makes a run that stops half way repeat this asset next time. Without it, a run that
       // stopped after the note update would see equal notes and never redo the translations.
       if (!interrupted) await client.tagAsset(key, pendingTag);
       // The note goes first, so a bot that picks up the translations straight away already sees it.
       if (noteChanged) await client.setNotes(key, note);
-      for (const locale of locales) {
-        if (retranslate === 'untranslate') await client.untranslate(key, locale);
-        else await client.flagTranslation(key, locale, flag);
+    }
+
+    // Read after the note is saved, so a translation completed against the old note is still sent back.
+    const redo =
+      retranslate === 'none' ? [] : translationsToRedo(await client.getTranslations(key), retranslate);
+    const locales = redo.map((translation) => translation.locale.code);
+
+    if (!dryRun) {
+      for (const redoLocale of locales) {
+        if (retranslate === 'untranslate') await client.untranslate(key, redoLocale);
+        else await client.flagTranslation(key, redoLocale, flag);
       }
       if (forced) {
         await client.tagAsset(key, `${tagPrefix}${entry.retranslate}`);
@@ -259,6 +293,10 @@ export const syncContext = async ({
   return results;
 };
 
+// The Loco API does not expose the bots of a project, so the script cannot check this itself.
+const BOT_NOTE =
+  'Notes reach translators and the AI model bots of Loco (Claude, Gemini, OpenAI). The DeepL bot does not receive them in batch or scheduled runs. Check which bot translates this project.';
+
 const summarize = (results, { dryRun, retranslate }) => {
   const count = (action) => results.filter((result) => result.action === action).length;
   const changed = results.filter((result) => result.action !== 'unchanged');
@@ -275,6 +313,8 @@ const summarize = (results, { dryRun, retranslate }) => {
             ({ key, action, locales, reasons }) =>
               `| \`${key}\` | ${action}${reasons ? ` (${reasons})` : ''} | ${locales.join(', ') || 'none'} |`,
           ),
+          '',
+          BOT_NOTE,
         ]
       : []),
   ].join('\n');
@@ -329,6 +369,7 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
     source,
     context,
     client: createLocoClient({ apiUrl: env.locoApiUrl || DEFAULT_API_URL, key: env.locoWriteKey }),
+    locale: env.lang,
     retranslate,
     flag: env.contextFlag || 'fuzzy',
     tagPrefix: env.contextTagPrefix || 'retranslate-',

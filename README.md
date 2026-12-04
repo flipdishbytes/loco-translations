@@ -224,7 +224,8 @@ Things to know:
 
 - Add the sidecar path to the import workflow `paths`, so a change to the sidecar alone starts the workflow.
 - Run with `contextDryRun: 'true'` first. The run summary lists what would change and nothing is written to Loco: the source file import and the removed-key deletion are skipped too.
-- Loco sends `notes` to its AI model bots (Claude, Gemini, OpenAI) for each asset. The DeepL bot receives them only for single translations (the suggest feature), not for batch or scheduled runs.
+- A note only helps when the translator can read it. See **Which bot reads the notes** below.
+- A new key gets its text in the `langs` locale. When that is the source locale of the Loco project, the asset and its note are created in one request. When it is another locale, the key is added the way the import adds it and the note is set straight after.
 - The sidecar ends in `.json`. If your code or scripts read every `*.json` file in the folder as a locale, exclude `*.context.json` or set `contextFile` to a path outside the folder.
 
 ```yaml
@@ -236,6 +237,23 @@ on:
       - 'localization/en.json'
       - 'localization/en.context.json'
 ```
+
+#### Which bot reads the notes
+
+Notes are shown to human translators in the Loco editor. For automatic translation it depends on the bot, and each Loco project can use a different one. Check it in Loco: open the project, select the bots tab (robot icon), open each bot and look at its **Scheduled** tab.
+
+| Bot in Loco | Receives the note of each asset |
+|-------------|---------------------------------|
+| AI model bots: Claude, Gemini, OpenAI / ChatGPT | Yes. Loco sends the `context` and `notes` of each asset with its text. |
+| DeepL | Only for single translations (the suggest feature). Not in batch or scheduled runs, because DeepL takes one context for a whole request. |
+| Google Translate, Microsoft Translator | Not documented by Loco. Assume no. |
+
+The Loco API does not expose the bots of a project, so the action cannot check this. The run summary repeats this table in one line when it changes something.
+
+If the scheduled bot of a project is DeepL, the notes do not change its translations. Schedule an AI model bot for that project. Two set-ups work:
+
+- The AI model bot translates everything: one scheduled task with status `Untranslated`, and `contextRetranslate: 'untranslate'`.
+- DeepL stays for normal strings and an AI model bot takes the strings with changed context: a second scheduled task on the AI model bot with status `Fuzzy` (or the flag in `contextFlag`), and `contextRetranslate: 'flag'`. A **new** key with a note is still first translated by the bot that takes `Untranslated`.
 
 #### Pull request check
 
