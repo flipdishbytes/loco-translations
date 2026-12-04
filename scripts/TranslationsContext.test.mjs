@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { createLocoClient, main, sourceText, syncContext, validateContext } from './TranslationsContext.mjs';
+import { createDeeplTranslator, createLocoClient, main, sourceText, syncContext, validateContext } from './TranslationsContext.mjs';
 
 const API = 'https://loco.test/api';
 const KEY = 'test-write-key';
@@ -18,7 +18,7 @@ const json = (status, body) => ({
 
 // In-memory stand-in for the Loco endpoints the script uses. It records every write.
 // `afterImport` lets a test act as a bot or translator that works between two requests of the script.
-const fakeLoco = (seed = {}, { afterImport } = {}) => {
+const fakeLoco = (seed = {}, { afterImport, localeCodes = ['en', 'de', 'fr'] } = {}) => {
   const assets = new Map();
   const translations = new Map();
   const writes = [];
@@ -38,7 +38,7 @@ const fakeLoco = (seed = {}, { afterImport } = {}) => {
     let match;
     if (method === 'GET' && path === '/assets') return json(200, [...assets.values()]);
     if (method === 'GET' && path === '/locales') {
-      return json(200, [{ code: 'en', source: true }, { code: 'de' }, { code: 'fr' }]);
+      return json(200, localeCodes.map((code) => ({ code, ...(code === 'en' ? { source: true } : {}) })));
     }
     if (method === 'POST' && path === '/import/json') {
       const params = new URLSearchParams(query);
@@ -95,6 +95,36 @@ const fakeLoco = (seed = {}, { afterImport } = {}) => {
   };
 
   return { assets, translations, writes, fetchImpl };
+};
+
+const DEEPL_KEY = 'deepl-test-key:fx';
+
+// In-memory stand-in for the two DeepL endpoints the script uses. `fail` returns a status code to fail a request.
+const fakeDeepl = ({
+  languages = ['DE', 'FR', 'ES', 'ES-419', 'EN-GB', 'EN-US', 'PT-PT', 'PT-BR'],
+  translate = ({ text, target_lang }) => `${target_lang}:${text[0]}`,
+  fail = () => undefined,
+} = {}) => {
+  const calls = [];
+  const urls = [];
+  const fetchImpl = async (url, { method, headers, body }) => {
+    assert.equal(headers.Authorization, `DeepL-Auth-Key ${DEEPL_KEY}`);
+    urls.push(url);
+    const path = url.replace('https://api-free.deepl.com', '');
+    if (method === 'GET' && path === '/v2/languages?type=target') {
+      return languages ? json(200, languages.map((language) => ({ language, name: language }))) : json(500, { message: 'down' });
+    }
+    if (method === 'POST' && path === '/v2/translate') {
+      const request = JSON.parse(body);
+      calls.push(request);
+      const status = fail(request, calls.length);
+      if (status) return json(status, { message: 'refused' });
+      return json(200, { translations: [{ detected_source_language: 'EN', text: translate(request) }] });
+    }
+    return json(404, { message: `No fake route for ${method} ${path}` });
+  };
+  const translator = createDeeplTranslator({ key: DEEPL_KEY, fetchImpl, sleep: async () => {} });
+  return { calls, urls, translator };
 };
 
 const run = (loco, context, options = {}) =>
@@ -395,3 +425,162 @@ describe('main', () => {
     assert.equal(await main(['sync'], { sourceFile: files({ Sale: { value: 'Sale' } }, { Sale: { note: 'A transaction' } }) }), 1);
   });
 });
+
+describe('createDeeplTranslator', () => {
+  it('sends one text with its context to the free API for a key that ends in :fx', async () => {
+    const deepl = fakeDeepl();
+    const text = await deepl.translator.translate({ text: 'Sale', context: 'A transaction', sourceLocale: 'en', targetLanguage: 'DE' });
+
+    assert.equal(text, 'DE:Sale');
+    assert.deepEqual(deepl.urls, ['https://api-free.deepl.com/v2/translate']);
+    assert.deepEqual(deepl.calls, [
+      { text: ['Sale'], target_lang: 'DE', source_lang: 'EN', context: 'A transaction', preserve_formatting: true },
+    ]);
+  });
+
+  it('keeps placeholders out of the translation and puts them back', async () => {
+    const deepl = fakeDeepl({
+      translate: ({ text }) => text[0].replace('Across', 'In').replace('sales &amp; refunds', 'Verkäufen &amp; Erstattungen'),
+    });
+    const text = await deepl.translator.translate({
+      text: 'Across {count} sales & refunds of {{name}}',
+      context: 'A count',
+      sourceLocale: 'en',
+      targetLanguage: 'DE',
+    });
+
+    assert.equal(text, 'In {count} Verkäufen & Erstattungen of {{name}}');
+    assert.equal(deepl.calls[0].text[0], 'Across <keep>{count}</keep> sales &amp; refunds of <keep>{{name}}</keep>');
+    assert.equal(deepl.calls[0].tag_handling, 'xml');
+    assert.deepEqual(deepl.calls[0].ignore_tags, ['keep']);
+  });
+
+  it('refuses a translation that lost or changed a placeholder', async () => {
+    const deepl = fakeDeepl({ translate: () => 'In {anzahl} Verkäufen' });
+    await assert.rejects(
+      deepl.translator.translate({ text: 'Across {count} sales', context: 'A count', targetLanguage: 'DE' }),
+      /changed the placeholders/,
+    );
+  });
+
+  it('maps a Loco locale to a DeepL target language', async () => {
+    const { translator } = fakeDeepl();
+    assert.equal(await translator.targetLanguage('de'), 'DE');
+    assert.equal(await translator.targetLanguage('en_US'), 'EN-US');
+    // A variant DeepL does not have falls back to the base language.
+    assert.equal(await translator.targetLanguage('es-MX'), 'ES');
+    // DeepL only has variants of Portuguese.
+    assert.equal(await translator.targetLanguage('pt'), 'PT-PT');
+    assert.equal(await translator.targetLanguage('cy'), null);
+  });
+
+  it('sends the locale code as it is when the language list cannot be read', async () => {
+    const { translator } = fakeDeepl({ languages: null });
+    assert.equal(await translator.targetLanguage('de'), 'DE');
+    assert.equal(await translator.targetLanguage('pt'), 'PT-PT');
+  });
+
+  it('retries after a 429 and gives up on a reached usage limit', async () => {
+    const busy = fakeDeepl({ fail: (request, call) => (call === 1 ? 429 : undefined) });
+    assert.equal(await busy.translator.translate({ text: 'Sale', context: 'A transaction', targetLanguage: 'DE' }), 'DE:Sale');
+    assert.equal(busy.calls.length, 2);
+
+    const spent = fakeDeepl({ fail: () => 456 });
+    await assert.rejects(
+      spent.translator.translate({ text: 'Sale', context: 'A transaction', targetLanguage: 'DE' }),
+      (error) => error.status === 456 && /usage limit/.test(error.message),
+    );
+    assert.equal(spent.calls.length, 1);
+  });
+});
+
+describe('syncContext with DeepL', () => {
+  const note = 'A completed customer transaction, not a discount';
+
+  it('translates a new key in every other locale, with its note as context', async () => {
+    const loco = fakeLoco();
+    const deepl = fakeDeepl();
+    const results = await run(loco, { Sale: { note } }, { locale: 'en', translator: deepl.translator });
+
+    assert.deepEqual(
+      deepl.calls.map(({ target_lang, context }) => [target_lang, context]),
+      [['DE', note], ['FR', note]],
+    );
+    assert.deepEqual(loco.writes.slice(1), ['POST /translations/Sale/de DE:Sale', 'POST /translations/Sale/fr FR:Sale']);
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'translated', fr: 'translated' });
+    assert.deepEqual(results[0].translations, [{ locale: 'de', text: 'DE:Sale' }, { locale: 'fr', text: 'FR:Sale' }]);
+  });
+
+  it('translates again after a changed note cleared the translations', async () => {
+    const loco = fakeLoco({ Sale: { notes: 'Old' } });
+    const deepl = fakeDeepl();
+    await run(loco, { Sale: { note } }, { locale: 'en', translator: deepl.translator });
+
+    assert.deepEqual(loco.writes, [
+      'POST /assets/Sale/tags name=retranslate-pending',
+      `PATCH /assets/Sale.json {"notes":"${note}"}`,
+      'POST /translations/Sale/de',
+      'POST /translations/Sale/fr',
+      'DELETE /assets/Sale/tags/retranslate-pending.json',
+      'POST /translations/Sale/de DE:Sale',
+      'POST /translations/Sale/fr FR:Sale',
+    ]);
+  });
+
+  it('fills a missing locale of an unchanged key and leaves translated locales alone', async () => {
+    const loco = fakeLoco({ Sale: { notes: note, locales: { en: 'translated', de: 'translated', fr: 'untranslated' } } });
+    const deepl = fakeDeepl();
+    await run(loco, { Sale: { note } }, { locale: 'en', translator: deepl.translator });
+    assert.deepEqual(loco.writes, ['POST /translations/Sale/fr FR:Sale']);
+
+    loco.writes.length = 0;
+    deepl.calls.length = 0;
+    await run(loco, { Sale: { note } }, { locale: 'en', translator: deepl.translator });
+    assert.deepEqual(loco.writes, []);
+    assert.deepEqual(deepl.calls, []);
+  });
+
+  it('skips a locale in the language of the source file and a key without a note', async () => {
+    const loco = fakeLoco({}, { localeCodes: ['en', 'en-US', 'de'] });
+    const deepl = fakeDeepl();
+    await run(loco, { Sale: { note }, Home: { retranslate: 1 } }, { locale: 'en', translator: deepl.translator });
+    assert.deepEqual(deepl.calls.map(({ target_lang, text }) => [target_lang, text[0]]), [['DE', 'Sale']]);
+  });
+
+  it('shows the translations in a dry run and writes nothing to Loco', async () => {
+    const loco = fakeLoco({ Sale: { notes: 'Old' } });
+    const deepl = fakeDeepl();
+    const results = await run(loco, { Sale: { note }, Home: { note: 'Navigation link' } }, { locale: 'en', translator: deepl.translator, dryRun: true });
+
+    assert.deepEqual(loco.writes, []);
+    // Sale: the locales the real run would clear. Home: a new key, so every other locale.
+    assert.deepEqual(results.map(({ key, translations }) => [key, translations.map(({ locale }) => locale)]), [
+      ['Sale', ['de', 'fr']],
+      ['Home', ['de', 'fr']],
+    ]);
+  });
+
+  it('warns about a failed locale and still translates the others', async () => {
+    const loco = fakeLoco();
+    const deepl = fakeDeepl({ fail: ({ target_lang }) => (target_lang === 'DE' ? 400 : undefined) });
+    const warnings = [];
+    const results = await run(loco, { Sale: { note } }, { locale: 'en', translator: deepl.translator, warn: (message) => warnings.push(message) });
+
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'untranslated', fr: 'translated' });
+    assert.equal(results[0].translationErrors.length, 1);
+    assert.match(warnings[0], /"Sale" was not translated to de with context: DeepL POST \/v2\/translate returned 400/);
+  });
+
+  it('stops asking DeepL once the usage limit is reached, without failing the sync', async () => {
+    const loco = fakeLoco();
+    const deepl = fakeDeepl({ fail: () => 456 });
+    const warnings = [];
+    const results = await run(loco, { Sale: { note }, Home: { note: 'Navigation link' } }, { locale: 'en', translator: deepl.translator, warn: (message) => warnings.push(message) });
+
+    assert.equal(deepl.calls.length, 1);
+    assert.deepEqual(results.map(({ action }) => action), ['created', 'created']);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /usage limit is reached.*stopped at "Sale" \(de\)/);
+  });
+});
+

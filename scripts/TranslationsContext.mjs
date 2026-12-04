@@ -14,6 +14,8 @@
 //   sync   Validates, then writes the notes to Loco. Run it BEFORE the source file import, so a new key is
 //          created with its note already set and is translated with context from the start.
 //
+// With deeplApiKey set, sync also translates the keys that have a note. See the environment variables.
+//
 // Sync rules, for each sidecar key:
 //   - Asset not in Loco: create it with the source text and the note.
 //   - Asset in Loco, note equal: do nothing.
@@ -37,6 +39,11 @@
 //   contextTagPrefix    Prefix of the version tag. Default: "retranslate-".
 //   contextDryRun       "true" reads from Loco and reports what would change, without writing.
 //   locoApiUrl          Default: https://localise.biz/api
+//   deeplApiKey         Optional. When set, each key that has a note is translated by DeepL in every locale
+//                       where it is untranslated, one key per request with the note as the DeepL "context",
+//                       and the result is saved in Loco. Loco's own DeepL bot cannot do this in scheduled or
+//                       bulk runs: it sends strings in batches and DeepL takes one context per request.
+//   deeplApiUrl         Default: https://api-free.deepl.com for keys that end in ":fx", else https://api.deepl.com
 
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { relative } from 'node:path';
@@ -51,6 +58,7 @@ const isPlainObject = (value) => typeof value === 'object' && value !== null && 
 const normalizeNote = (note) => (note ?? '').replace(/\r\n?/g, '\n').trim();
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const sameLocale = (a, b) => a.toLowerCase().replaceAll('_', '-') === b.toLowerCase().replaceAll('_', '-');
+const baseLanguage = (locale) => locale.toLowerCase().split(/[-_]/)[0];
 
 // Reads the source text of a key. Supports the value format {"key": {"value": "..."}} and flat {"key": "..."}.
 export const sourceText = (value) => {
@@ -170,6 +178,126 @@ export const createLocoClient = ({ apiUrl = DEFAULT_API_URL, key, fetchImpl = fe
     flagTranslation: (id, locale, flag) => request('POST', `${translationPath(id, locale)}/flag`, { form: { flag } }),
     // An empty body marks the translation as untranslated and keeps its revision history.
     untranslate: (id, locale) => request('POST', translationPath(id, locale), { text: '' }),
+    translate: (id, locale, text) => request('POST', translationPath(id, locale), { text }),
+  };
+};
+
+export class DeeplError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = 'DeeplError';
+    this.status = status;
+  }
+}
+
+// Placeholders such as {name}, {{name}}, ${name} and %s must reach the translation unchanged.
+const PLACEHOLDER = /\{\{[^{}]*\}\}|\$?\{[^{}]*\}|%(?:\d+\$)?[sdif@]/g;
+const escapeXml = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const unescapeXml = (text) => text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+const placeholdersOf = (text) => (text.match(PLACEHOLDER) ?? []).sort();
+
+// Wraps each placeholder in a tag that DeepL is told to leave alone.
+const protectPlaceholders = (text) => {
+  let protectedText = '';
+  let last = 0;
+  for (const match of text.matchAll(PLACEHOLDER)) {
+    protectedText += `${escapeXml(text.slice(last, match.index))}<keep>${escapeXml(match[0])}</keep>`;
+    last = match.index + match[0].length;
+  }
+  return protectedText + escapeXml(text.slice(last));
+};
+
+// Where a Loco locale has no exact DeepL target and DeepL only offers variants of the language.
+const DEEPL_DEFAULT_VARIANT = { EN: 'EN-GB', PT: 'PT-PT', ZH: 'ZH-HANS' };
+
+// Minimal DeepL client for one text per request, so each text can have its own context.
+// See https://developers.deepl.com/api-reference/translate
+export const createDeeplTranslator = ({ key, apiUrl, fetchImpl = fetch, sleep = defaultSleep }) => {
+  const baseUrl = apiUrl || (key.endsWith(':fx') ? 'https://api-free.deepl.com' : 'https://api.deepl.com');
+
+  const request = async (method, path, json) => {
+    const headers = { Authorization: `DeepL-Auth-Key ${key}`, Accept: 'application/json' };
+    if (json) headers['Content-Type'] = 'application/json';
+
+    for (let attempt = 1; ; attempt += 1) {
+      let response;
+      try {
+        response = await fetchImpl(`${baseUrl}${path}`, { method, headers, body: json ? JSON.stringify(json) : undefined });
+      } catch (error) {
+        if (attempt >= MAX_ATTEMPTS) throw new DeeplError(`DeepL ${method} ${path} failed: ${error.message}`);
+        await sleep(1000 * 2 ** (attempt - 1));
+        continue;
+      }
+      if (response.ok) return JSON.parse(await response.text());
+
+      // A translation request changes nothing at DeepL, so it is safe to send again.
+      const retryable = response.status === 429 || response.status >= 500;
+      if (retryable && attempt < MAX_ATTEMPTS) {
+        const retryAfter = Number(response.headers?.get?.('retry-after'));
+        await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 1000 * 2 ** (attempt - 1));
+        continue;
+      }
+
+      let detail = '';
+      try {
+        const parsed = JSON.parse(await response.text());
+        detail = parsed.message ?? parsed.error?.message ?? '';
+      } catch {
+        // The body is not JSON. The status code alone is reported.
+      }
+      const meaning = { 403: 'the DeepL key was refused', 456: 'the DeepL usage limit is reached' }[response.status];
+      throw new DeeplError(
+        `DeepL ${method} ${path} returned ${response.status}${meaning ? ` (${meaning})` : ''}${detail ? `: ${detail}` : ''}`,
+        response.status,
+      );
+    }
+  };
+
+  // The target languages of DeepL, read once. Without the list the locale code is sent as it is.
+  let targets;
+  const loadTargets = async () => {
+    if (targets !== undefined) return targets;
+    try {
+      const languages = await request('GET', '/v2/languages?type=target');
+      targets = new Set(languages.map(({ language }) => language.toUpperCase()));
+    } catch (error) {
+      // A refused key or a reached limit stops the run. Anything else only loses the check of the code.
+      if (error.status === 403 || error.status === 456) throw error;
+      targets = null;
+    }
+    return targets;
+  };
+
+  return {
+    // Returns the DeepL target language for a Loco locale, or null when DeepL does not have the language.
+    // A variant DeepL does not have falls back to the base language, as Loco's own DeepL bot does.
+    targetLanguage: async (locale) => {
+      const code = locale.replaceAll('_', '-').toUpperCase();
+      const [base] = code.split('-');
+      const known = await loadTargets();
+      if (!known) return DEEPL_DEFAULT_VARIANT[code] ?? code;
+      return [code, base, DEEPL_DEFAULT_VARIANT[base]].find((candidate) => candidate && known.has(candidate)) ?? null;
+    },
+
+    translate: async ({ text, context, sourceLocale, targetLanguage }) => {
+      const hasPlaceholders = placeholdersOf(text).length > 0;
+      const response = await request('POST', '/v2/translate', {
+        text: [hasPlaceholders ? protectPlaceholders(text) : text],
+        target_lang: targetLanguage,
+        ...(sourceLocale ? { source_lang: baseLanguage(sourceLocale).toUpperCase() } : {}),
+        context,
+        // Interface strings: keep casing and punctuation as they are in the source.
+        preserve_formatting: true,
+        ...(hasPlaceholders ? { tag_handling: 'xml', ignore_tags: ['keep'] } : {}),
+      });
+      const raw = response?.translations?.[0]?.text;
+      if (typeof raw !== 'string' || !raw.trim()) throw new DeeplError('DeepL returned no translation.');
+      const translated = hasPlaceholders ? unescapeXml(raw.replace(/<\/?keep>/g, '')) : raw;
+      if (placeholdersOf(translated).join('\u0000') !== placeholdersOf(text).join('\u0000')) {
+        throw new DeeplError(`DeepL changed the placeholders: "${translated}".`);
+      }
+      return translated;
+    },
   };
 };
 
@@ -194,7 +322,9 @@ export const syncContext = async ({
   flag = 'fuzzy',
   tagPrefix = 'retranslate-',
   dryRun = false,
+  translator,
   log = console.log,
+  warn = () => {},
 }) => {
   if (!RETRANSLATE_MODES.includes(retranslate)) {
     throw new Error(`contextRetranslate must be one of: ${RETRANSLATE_MODES.join(', ')}. Got "${retranslate}".`);
@@ -208,11 +338,72 @@ export const syncContext = async ({
   // POST /assets writes the text to the source locale of the Loco project. That is only correct when the
   // source file is in that locale. The locales are read at most once, and only when a key must be created.
   let projectLocales;
+  const getProjectLocales = async () => {
+    projectLocales ??= await client.listLocales();
+    return projectLocales;
+  };
   const fileIsInSourceLocale = async () => {
     if (!locale) return true;
-    projectLocales ??= await client.listLocales();
-    const sourceLocale = projectLocales.find((projectLocale) => projectLocale.source || projectLocale.native);
+    const sourceLocale = (await getProjectLocales()).find((projectLocale) => projectLocale.source || projectLocale.native);
     return !sourceLocale || sameLocale(sourceLocale.code, locale);
+  };
+
+  // With a DeepL translator: translates the key in every locale where it has no translation, one request
+  // per locale with the note as context, and saves the result in Loco. It runs for every key that has a
+  // note, also an unchanged one, so a translation that failed in an earlier run is done by the next one.
+  // `inLoco: false` skips the read for a key that was just created. `cleared` lists the locales a dry run
+  // would have cleared.
+  let deeplStopped = false;
+  const translateWithContext = async (result, { note, inLoco, cleared = [] }) => {
+    if (!translator || note === undefined || deeplStopped) return;
+    const current = inLoco ? await client.getTranslations(result.key) : [];
+    const hasTranslation = (code) =>
+      !cleared.some((clearedCode) => sameLocale(clearedCode, code)) &&
+      current.some((translation) => translation.translated && translation.locale?.code && sameLocale(translation.locale.code, code));
+
+    result.translations = [];
+    result.translationErrors = [];
+    for (const projectLocale of await getProjectLocales()) {
+      const { code } = projectLocale;
+      if (projectLocale.source || projectLocale.native) continue;
+      // The same language as the source file, for example en-US for en: there is nothing to translate.
+      if (locale && baseLanguage(code) === baseLanguage(locale)) continue;
+      if (hasTranslation(code)) continue;
+      try {
+        const targetLanguage = await translator.targetLanguage(code);
+        if (!targetLanguage) {
+          result.translationErrors.push({ locale: code, error: 'DeepL does not have this language.' });
+          continue;
+        }
+        const text = await translator.translate({
+          text: sourceText(source[result.key]),
+          context: note,
+          sourceLocale: locale,
+          targetLanguage,
+        });
+        if (!dryRun) await client.translate(result.key, code, text);
+        result.translations.push({ locale: code, text });
+      } catch (error) {
+        if (!(error instanceof DeeplError)) throw error;
+        if (error.status === 403 || error.status === 456) {
+          // No later request can succeed. The keys stay untranslated in Loco and the next run tries again.
+          deeplStopped = true;
+          warn(`${error.message}. DeepL translation with context stopped at "${result.key}" (${code}).`);
+          break;
+        }
+        result.translationErrors.push({ locale: code, error: error.message });
+      }
+    }
+    for (const { locale: failedLocale, error } of result.translationErrors) {
+      warn(`"${result.key}" was not translated to ${failedLocale} with context: ${error}`);
+    }
+    if (result.translations.length) {
+      log(
+        `${result.key}: DeepL ${dryRun ? 'would translate' : 'translated'} ${result.translations
+          .map((translation) => translation.locale)
+          .join(', ')} with the note as context`,
+      );
+    }
   };
 
   for (const [key, entry] of Object.entries(context)) {
@@ -231,6 +422,7 @@ export const syncContext = async ({
         }
         results.push({ key, action: 'created', locales: [] });
         log(`${key}: ${dryRun ? 'would create' : 'created'} with note`);
+        await translateWithContext(results.at(-1), { note, inLoco: false });
         continue;
       }
       // The file is in another locale. Add the key the way the import does, so its text goes to that locale.
@@ -253,6 +445,7 @@ export const syncContext = async ({
 
     if (!created && !noteChanged && !forced && !interrupted) {
       results.push({ key, action: 'unchanged', locales: [] });
+      await translateWithContext(results.at(-1), { note, inLoco: true });
       continue;
     }
 
@@ -284,6 +477,7 @@ export const syncContext = async ({
     if (created) {
       results.push({ key, action: 'created', locales });
       log(`${key}: created with note${locales.length ? `; ${retranslate} ${locales.join(', ')}` : ''}`);
+      await translateWithContext(results.at(-1), { note, inLoco: false });
       continue;
     }
 
@@ -296,6 +490,12 @@ export const syncContext = async ({
         retranslate === 'none' ? 'translations left as they are' : `${retranslate} ${locales.join(', ') || 'no locales'}`
       }`,
     );
+    // A dry run has not cleared the translations, so the locales it would clear are passed on.
+    await translateWithContext(results.at(-1), {
+      note,
+      inLoco: true,
+      cleared: dryRun && retranslate === 'untranslate' ? locales : [],
+    });
   }
 
   return results;
@@ -303,11 +503,17 @@ export const syncContext = async ({
 
 // The Loco API does not expose the bots of a project, so the script cannot check this itself.
 const BOT_NOTE =
-  'Notes reach translators and the AI model bots of Loco (Claude, Gemini, OpenAI). The DeepL bot does not receive them in batch or scheduled runs. The scheduled task for untranslated strings must belong to an AI model bot for the notes to be used.';
+  'Notes reach translators and the AI model bots of Loco (Claude, Gemini, OpenAI). The DeepL bot of Loco does not receive them in batch or scheduled runs. Set `deeplApiKey` to have this action translate the keys that have a note with DeepL, with the note as context.';
+const DEEPL_NOTE =
+  'Keys that have a note are translated by DeepL from this action, one key per request with the note as context. All other keys are translated by the bots of the Loco project as before.';
 
-const summarize = (results, { dryRun, retranslate }) => {
+const tableCell = (text) => text.replaceAll('|', '\\|').replace(/\s*\n\s*/g, ' ');
+
+const summarize = (results, { dryRun, retranslate, withDeepl }) => {
   const count = (action) => results.filter((result) => result.action === action).length;
   const changed = results.filter((result) => result.action !== 'unchanged');
+  const translated = results.flatMap(({ key, translations = [] }) => translations.map((translation) => ({ key, ...translation })));
+  const failed = results.flatMap(({ key, translationErrors = [] }) => translationErrors.map((failure) => ({ key, ...failure })));
   return [
     `## Translation context sync${dryRun ? ' (dry run)' : ''}`,
     '',
@@ -321,10 +527,22 @@ const summarize = (results, { dryRun, retranslate }) => {
             ({ key, action, locales, reasons }) =>
               `| \`${key}\` | ${action}${reasons ? ` (${reasons})` : ''} | ${locales.join(', ') || 'none'} |`,
           ),
-          '',
-          BOT_NOTE,
         ]
       : []),
+    ...(translated.length
+      ? [
+          '',
+          `### ${dryRun ? 'DeepL would translate' : 'Translated by DeepL'} with the note as context`,
+          '',
+          '| Key | Locale | Translation |',
+          '| --- | --- | --- |',
+          ...translated.map(({ key, locale, text }) => `| \`${key}\` | ${locale} | ${tableCell(text)} |`),
+        ]
+      : []),
+    ...(failed.length
+      ? ['', '### Not translated with context', '', ...failed.map(({ key, locale, error }) => `- \`${key}\` (${locale}): ${error}`)]
+      : []),
+    ...(changed.length || translated.length ? ['', withDeepl ? DEEPL_NOTE : BOT_NOTE] : []),
   ].join('\n');
 };
 
@@ -382,9 +600,12 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
     flag: env.contextFlag || 'fuzzy',
     tagPrefix: env.contextTagPrefix || 'retranslate-',
     dryRun,
+    translator: env.deeplApiKey ? createDeeplTranslator({ key: env.deeplApiKey, apiUrl: env.deeplApiUrl }) : undefined,
+    // A failed DeepL translation does not fail the run: the import of the source file must still happen.
+    warn: (message) => console.log(`::warning title=Translation context::${message}`),
   });
 
-  const summary = summarize(results, { dryRun, retranslate });
+  const summary = summarize(results, { dryRun, retranslate, withDeepl: Boolean(env.deeplApiKey) });
   console.log(`\n${summary}`);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${summary}\n`);
   return 0;

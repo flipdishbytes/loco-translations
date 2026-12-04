@@ -73,6 +73,9 @@ inputs:
     description: 'What happens to existing translations when a note changes or a retranslate number goes up: untranslate (mark as untranslated, so the bot task that translates new strings translates it again with the note), flag (set contextFlag, keep the text), or none'
     required: false
     default: 'untranslate'
+  deeplApiKey:
+    description: 'Optional DeepL API key. When set, the context sync translates each key that has a note with DeepL, one key per request with the note as the DeepL context, in every locale where the key is untranslated, and saves the result in Loco. Can be the same key the DeepL bot in Loco uses.'
+    required: false
   contextFlag:
     description: 'Loco flag set on translations when contextRetranslate is flag'
     required: false
@@ -212,6 +215,7 @@ runs:
         contextRetranslate: ${{ inputs.contextRetranslate }}
         contextFlag: ${{ inputs.contextFlag }}
         contextDryRun: ${{ inputs.contextDryRun }}
+        deeplApiKey: ${{ inputs.deeplApiKey }}
       shell: bash
 
     - name: Translations Seed (import to Loco)
