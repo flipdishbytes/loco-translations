@@ -70,9 +70,9 @@ inputs:
     description: 'Translation context sidecar, relative to the repository root. Default: <translationsFolder>/<lang>.context.json. In import mode the context sync runs only when this file exists.'
     required: false
   contextRetranslate:
-    description: 'What happens to existing translations when a note changes or a retranslate number goes up: flag (set contextFlag, keep the text), untranslate (mark as untranslated so a bot translates it again), or none'
+    description: 'What happens to existing translations when a note changes or a retranslate number goes up: untranslate (mark as untranslated, so the bot task that translates new strings translates it again with the note), flag (set contextFlag, keep the text), or none'
     required: false
-    default: 'flag'
+    default: 'untranslate'
   contextFlag:
     description: 'Loco flag set on translations when contextRetranslate is flag'
     required: false

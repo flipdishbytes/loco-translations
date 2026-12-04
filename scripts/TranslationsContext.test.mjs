@@ -178,7 +178,7 @@ describe('syncContext', () => {
   it('sends back a translation made between the import of a new key and the save of its note', async () => {
     // A bot translates German as soon as the key exists, before the note is saved.
     const loco = fakeLoco({}, { afterImport: (translations) => { translations.de = 'translated'; } });
-    const results = await run(loco, { Sale: { note: 'Une transaction', retranslate: 2 } }, { locale: 'fr' });
+    const results = await run(loco, { Sale: { note: 'Une transaction', retranslate: 2 } }, { locale: 'fr', retranslate: 'flag' });
 
     assert.deepEqual(loco.translations.get('Sale'), { en: 'untranslated', de: 'fuzzy', fr: 'translated' });
     assert.deepEqual(loco.assets.get('Sale').tags, ['retranslate-2']);
@@ -195,7 +195,7 @@ describe('syncContext', () => {
   it('repairs a key that was added in another locale but did not get its note', async () => {
     // An earlier run stopped after the import and before the note was saved.
     const loco = fakeLoco({ Sale: { notes: '', locales: { en: 'untranslated', de: 'translated', fr: 'translated' } } });
-    const results = await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr' });
+    const results = await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr', retranslate: 'flag' });
 
     assert.equal(loco.assets.get('Sale').notes, 'Une transaction');
     assert.deepEqual(loco.translations.get('Sale'), { en: 'untranslated', de: 'fuzzy', fr: 'translated' });
@@ -222,7 +222,7 @@ describe('syncContext', () => {
   it('updates a changed note and flags the translated locales once', async () => {
     const loco = fakeLoco({ Sale: { notes: '', locales: { en: 'translated', de: 'translated', fr: 'untranslated', it: 'incorrect' } } });
     const context = { Sale: { note: 'A transaction' } };
-    const results = await run(loco, context);
+    const results = await run(loco, context, { retranslate: 'flag' });
 
     assert.deepEqual(loco.writes, [
       'POST /assets/Sale/tags name=retranslate-pending',
@@ -235,21 +235,21 @@ describe('syncContext', () => {
     assert.deepEqual(results[0].locales, ['de']);
 
     loco.writes.length = 0;
-    await run(loco, context);
+    await run(loco, context, { retranslate: 'flag' });
     assert.deepEqual(loco.writes, [], 'a second run with no change must not write');
   });
 
   it('redoes translations once when the retranslate number goes up', async () => {
     const loco = fakeLoco({ Sale: { notes: 'A transaction', tags: ['retranslate-1', 'payouts'] } });
     const context = { Sale: { note: 'A transaction', retranslate: 2 } };
-    await run(loco, context);
+    await run(loco, context, { retranslate: 'flag' });
 
     assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'fuzzy', fr: 'fuzzy' });
     assert.deepEqual(loco.assets.get('Sale').tags, ['payouts', 'retranslate-2']);
     assert.ok(!loco.writes.some((write) => write.startsWith('PATCH')), 'the note did not change');
 
     loco.writes.length = 0;
-    await run(loco, context);
+    await run(loco, context, { retranslate: 'flag' });
     assert.deepEqual(loco.writes, []);
   });
 
@@ -274,10 +274,24 @@ describe('syncContext', () => {
   it('finishes an asset that an earlier run left half done', async () => {
     // The earlier run updated the note and stopped before it flagged the translations.
     const loco = fakeLoco({ Sale: { notes: 'A transaction', tags: ['retranslate-pending'] } });
-    await run(loco, { Sale: { note: 'A transaction' } });
+    await run(loco, { Sale: { note: 'A transaction' } }, { retranslate: 'flag' });
 
     assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'fuzzy', fr: 'fuzzy' });
     assert.deepEqual(loco.assets.get('Sale').tags, []);
+  });
+
+  it('clears the translations by default, so the task that takes untranslated strings redoes them', async () => {
+    const loco = fakeLoco({ Sale: { notes: 'Old', locales: { en: 'translated', de: 'translated', fr: 'untranslated' } } });
+    const results = await run(loco, { Sale: { note: 'A transaction' } });
+
+    assert.deepEqual(loco.writes, [
+      'POST /assets/Sale/tags name=retranslate-pending',
+      'PATCH /assets/Sale.json {"notes":"A transaction"}',
+      'POST /translations/Sale/de',
+      'DELETE /assets/Sale/tags/retranslate-pending.json',
+    ]);
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'untranslated', fr: 'untranslated' });
+    assert.deepEqual(results[0].locales, ['de']);
   });
 
   it('marks translations as untranslated in untranslate mode, including flagged ones', async () => {
@@ -295,7 +309,7 @@ describe('syncContext', () => {
 
   it('uses the configured flag and tag prefix', async () => {
     const loco = fakeLoco({ Sale: {} });
-    await run(loco, { Sale: { note: 'A transaction', retranslate: 1 } }, { flag: 'provisional', tagPrefix: 'ctx-' });
+    await run(loco, { Sale: { note: 'A transaction', retranslate: 1 } }, { retranslate: 'flag', flag: 'provisional', tagPrefix: 'ctx-' });
     assert.equal(loco.translations.get('Sale').de, 'provisional');
     assert.deepEqual(loco.assets.get('Sale').tags, ['ctx-1']);
   });

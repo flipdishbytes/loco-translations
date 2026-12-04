@@ -214,11 +214,11 @@ Loco holds the state, so there is no state file: the note is compared with the n
 
 `contextRetranslate` sets how translations are sent back:
 
-- `flag` (default): sets the `contextFlag` flag (default `fuzzy`) on each existing translation. The text stays in Loco. A translator, or a bot task that is set to translate that flag, must process it.
-- `untranslate`: marks each existing translation as untranslated (history is kept), so a bot task that translates untranslated items translates it again with the note.
+- `untranslate` (default): marks each existing translation as untranslated (history is kept). The bot task that translates new strings then translates it again, with the note. New strings and strings with a changed note go through the same single task.
+- `flag`: sets the `contextFlag` flag (default `fuzzy`) on each existing translation. The text stays in Loco. Nothing translates it again unless a translator, or a second bot task set to that flag, processes it.
 - `none`: only updates notes and tags.
 
-In both `flag` and `untranslate` mode the translation is no longer in the `translated` state, so the export leaves the key out of the locale files until it is translated again.
+In both `untranslate` and `flag` mode the translation is no longer in the `translated` state, so the export leaves the key out of the locale files until it is translated again.
 
 Things to know:
 
@@ -252,10 +252,17 @@ Notes are shown to human translators in the Loco editor. For automatic translati
 
 The Loco API does not expose the bots of a project, so the action cannot check this. The run summary repeats this table in one line when it changes something.
 
-If the scheduled bot of a project is DeepL, the notes do not change its translations. Schedule an AI model bot for that project. Two set-ups work:
+##### Set-up: one bot task that uses the notes
 
-- The AI model bot translates everything: one scheduled task with status `Untranslated`, and `contextRetranslate: 'untranslate'`.
-- DeepL stays for normal strings and an AI model bot takes the strings with changed context: a second scheduled task on the AI model bot with status `Fuzzy` (or the flag in `contextFlag`), and `contextRetranslate: 'flag'`. A **new** key with a note is still first translated by the bot that takes `Untranslated`.
+The action cannot start a bot: the Loco API has no endpoint for it. Translation stays with the scheduled bot task of the project, so that task must belong to a bot that reads notes. One task is enough:
+
+1. In Loco, give an AI model bot (Claude, Gemini or OpenAI) one scheduled task: from the source locale to all locales, status `Untranslated`.
+2. Remove or pause the scheduled tasks of every other bot that takes `Untranslated` strings (DeepL for example). Two tasks on the same strings race, and the first one to run wins.
+3. Keep `contextRetranslate` at its default, `untranslate`.
+
+The flow is then the same for every string. The action saves the note. A new key is untranslated, and a key whose note changed is made untranslated. The one task translates both, with the note.
+
+If the scheduled bot of a project is DeepL, the notes are saved but do not change its translations.
 
 #### Pull request check
 
@@ -292,8 +299,8 @@ The script also runs on its own: `sourceFile=localization/en.json node scripts/T
 | `deleteRemovedKeys` | — | Optional | Delete Loco assets removed from the source JSON by the triggering push. Default `false`. |
 | `deleteMaxCount` | — | Optional | Maximum automatically removed assets processed in one run. Default `20`. |
 | `contextFile` | — | Optional | Translation context sidecar, relative to the repository root. Default `<translationsFolder>/<lang>.context.json`. The context sync runs only when the file exists. |
-| `contextRetranslate` | — | Optional | `flag` (default), `untranslate` or `none`. See **Optional translation context**. |
-| `contextFlag` | — | Optional | Flag set on translations in `flag` mode. Default `fuzzy`. |
+| `contextRetranslate` | — | Optional | `untranslate` (default), `flag` or `none`. See **Optional translation context**. |
+| `contextFlag` | — | Optional | Flag set on translations when `contextRetranslate` is `flag`. Default `fuzzy`. |
 | `contextDryRun` | — | Optional | Report what the context sync would change and write nothing to Loco. The import and the removed-key deletion are skipped too. Default `false`. |
 | `contextCheckOnly` | — | — | Only validate the context sidecar (pull request check). Needs `langs` and `translationsFolder` only. Default `false`. |
 | `filesExtension` | Optional | — | JSON only. |

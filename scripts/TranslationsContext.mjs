@@ -28,7 +28,7 @@
 //   lang                Locale of the source file (e.g. en), the same value the import uses. When it is not
 //                       the source locale of the Loco project, a new key gets its text in this locale.
 //   locoWriteKey        Loco full-access key. Required for sync.
-//   contextRetranslate  How to send translations back: "flag" (default), "untranslate" or "none".
+//   contextRetranslate  How to send translations back: "untranslate" (default), "flag" or "none".
 //                         flag         Sets contextFlag on each existing translation. The text stays in Loco.
 //                         untranslate  Marks each existing translation as untranslated, so a bot that
 //                                      translates untranslated items picks it up. History is kept.
@@ -190,7 +190,7 @@ export const syncContext = async ({
   context,
   client,
   locale,
-  retranslate = 'flag',
+  retranslate = 'untranslate',
   flag = 'fuzzy',
   tagPrefix = 'retranslate-',
   dryRun = false,
@@ -303,7 +303,7 @@ export const syncContext = async ({
 
 // The Loco API does not expose the bots of a project, so the script cannot check this itself.
 const BOT_NOTE =
-  'Notes reach translators and the AI model bots of Loco (Claude, Gemini, OpenAI). The DeepL bot does not receive them in batch or scheduled runs. Check which bot translates this project.';
+  'Notes reach translators and the AI model bots of Loco (Claude, Gemini, OpenAI). The DeepL bot does not receive them in batch or scheduled runs. The scheduled task for untranslated strings must belong to an AI model bot for the notes to be used.';
 
 const summarize = (results, { dryRun, retranslate }) => {
   const count = (action) => results.filter((result) => result.action === action).length;
@@ -372,7 +372,7 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
     return 1;
   }
   const dryRun = env.contextDryRun === 'true';
-  const retranslate = env.contextRetranslate || 'flag';
+  const retranslate = env.contextRetranslate || 'untranslate';
   const results = await syncContext({
     source,
     context,
