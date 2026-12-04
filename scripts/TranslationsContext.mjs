@@ -174,10 +174,12 @@ export const createLocoClient = ({ apiUrl = DEFAULT_API_URL, key, fetchImpl = fe
 };
 
 // Decides which translations of an asset go back for retranslation. The source locale is never touched.
-const translationsToRedo = (translations, mode) =>
+const translationsToRedo = (translations, mode, fileLocale) =>
   translations.filter((translation) => {
     const locale = translation.locale ?? {};
     if (locale.source || locale.native) return false;
+    // The text in the locale of the source file is written by hand, so it is never sent back.
+    if (fileLocale && locale.code && sameLocale(locale.code, fileLocale)) return false;
     if (!translation.translated) return false;
     // In flag mode a translation that already has a flag is already out of the "translated" state.
     return mode === 'untranslate' || !translation.flagged;
@@ -213,32 +215,32 @@ export const syncContext = async ({
     return !sourceLocale || sameLocale(sourceLocale.code, locale);
   };
 
-  const createWithNote = async (key, text, note) => {
-    if (await fileIsInSourceLocale()) {
-      // One request: the asset never exists without its note.
-      await client.createAsset({ id: key, text, notes: note });
-      return;
-    }
-    // The file is in another locale. Add the key the way the import does, so its text goes to that locale,
-    // then set the note. If the run stops between the two, the next run sees a different note and repairs it.
-    await client.importNew(locale, { [key]: text });
-    if (note) await client.setNotes(key, note);
-  };
-
   for (const [key, entry] of Object.entries(context)) {
-    const asset = assets.get(key);
+    let asset = assets.get(key);
+    let created = false;
     const note = entry.note === undefined ? undefined : normalizeNote(entry.note);
 
     if (!asset) {
       // New key: create it with the note before the import, so it is never translated without context.
-      if (!dryRun) {
-        await createWithNote(key, sourceText(source[key]), note);
-        // There are no translations to redo yet, so the requested version counts as applied.
-        if (entry.retranslate) await client.tagAsset(key, `${tagPrefix}${entry.retranslate}`);
+      if (dryRun || (await fileIsInSourceLocale())) {
+        if (!dryRun) {
+          // One request: the asset never exists without its note.
+          await client.createAsset({ id: key, text: sourceText(source[key]), notes: note });
+          // There are no translations to redo yet, so the requested version counts as applied.
+          if (entry.retranslate) await client.tagAsset(key, `${tagPrefix}${entry.retranslate}`);
+        }
+        results.push({ key, action: 'created', locales: [] });
+        log(`${key}: ${dryRun ? 'would create' : 'created'} with note`);
+        continue;
       }
-      results.push({ key, action: 'created', locales: [] });
-      log(`${key}: ${dryRun ? 'would create' : 'created'} with note`);
-      continue;
+      // The file is in another locale. Add the key the way the import does, so its text goes to that locale.
+      // Loco cannot take the text and the note in one request here, so the key then goes through the same
+      // steps as an existing key without a note: the note is saved, and a translation made before the note
+      // was there is sent back. If the run stops part way, the next run sees a different note or the pending
+      // tag and finishes the job.
+      await client.importNew(locale, { [key]: sourceText(source[key]) });
+      asset = { id: key, notes: '', tags: [] };
+      created = true;
     }
 
     const tags = asset.tags ?? [];
@@ -249,7 +251,7 @@ export const syncContext = async ({
     // The pending tag is left behind only when an earlier run stopped part way through this asset.
     const interrupted = tags.includes(pendingTag);
 
-    if (!noteChanged && !forced && !interrupted) {
+    if (!created && !noteChanged && !forced && !interrupted) {
       results.push({ key, action: 'unchanged', locales: [] });
       continue;
     }
@@ -264,7 +266,7 @@ export const syncContext = async ({
 
     // Read after the note is saved, so a translation completed against the old note is still sent back.
     const redo =
-      retranslate === 'none' ? [] : translationsToRedo(await client.getTranslations(key), retranslate);
+      retranslate === 'none' ? [] : translationsToRedo(await client.getTranslations(key), retranslate, locale);
     const locales = redo.map((translation) => translation.locale.code);
 
     if (!dryRun) {
@@ -277,6 +279,12 @@ export const syncContext = async ({
         for (const oldTag of versionTags) await client.untagAsset(key, oldTag);
       }
       await client.untagAsset(key, pendingTag);
+    }
+
+    if (created) {
+      results.push({ key, action: 'created', locales });
+      log(`${key}: created with note${locales.length ? `; ${retranslate} ${locales.join(', ')}` : ''}`);
+      continue;
     }
 
     const reasons = [noteChanged && 'note changed', forced && `retranslate ${entry.retranslate}`, interrupted && 'resumed']

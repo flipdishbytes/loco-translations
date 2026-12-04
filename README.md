@@ -225,7 +225,8 @@ Things to know:
 - Add the sidecar path to the import workflow `paths`, so a change to the sidecar alone starts the workflow.
 - Run with `contextDryRun: 'true'` first. The run summary lists what would change and nothing is written to Loco: the source file import and the removed-key deletion are skipped too.
 - A note only helps when the translator can read it. See **Which bot reads the notes** below.
-- A new key gets its text in the `langs` locale. When that is the source locale of the Loco project, the asset and its note are created in one request. When it is another locale, the key is added the way the import adds it and the note is set straight after.
+- A new key gets its text in the `langs` locale. When that is the source locale of the Loco project, the asset and its note are created in one request. When it is another locale, the key is added the way the import adds it and the note is set straight after. A translation that a bot or a translator made in between is sent back the same way as for a changed note.
+- The text in the `langs` locale comes from your source file, so the sync never flags or clears it.
 - The sidecar ends in `.json`. If your code or scripts read every `*.json` file in the folder as a locale, exclude `*.context.json` or set `contextFile` to a path outside the folder.
 
 ```yaml

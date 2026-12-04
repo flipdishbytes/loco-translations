@@ -17,7 +17,8 @@ const json = (status, body) => ({
 });
 
 // In-memory stand-in for the Loco endpoints the script uses. It records every write.
-const fakeLoco = (seed = {}) => {
+// `afterImport` lets a test act as a bot or translator that works between two requests of the script.
+const fakeLoco = (seed = {}, { afterImport } = {}) => {
   const assets = new Map();
   const translations = new Map();
   const writes = [];
@@ -47,6 +48,7 @@ const fakeLoco = (seed = {}) => {
         if (assets.has(id)) continue;
         assets.set(id, { id, notes: '', tags: [] });
         translations.set(id, { en: 'untranslated', de: 'untranslated', fr: 'untranslated', [params.get('locale')]: 'translated' });
+        afterImport?.(translations.get(id));
       }
       return json(200, { status: 200, message: 'ok' });
     }
@@ -158,15 +160,36 @@ describe('syncContext', () => {
 
   it('puts the text of a new key in the file locale when that is not the source locale', async () => {
     const loco = fakeLoco();
-    await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr' });
+    const results = await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr' });
 
     assert.deepEqual(loco.writes, [
       'POST /import/json?index=id&locale=fr&ignore-existing=true {"Sale":"Sale"}',
+      'POST /assets/Sale/tags name=retranslate-pending',
       'PATCH /assets/Sale.json {"notes":"Une transaction"}',
+      'DELETE /assets/Sale/tags/retranslate-pending.json',
     ]);
     // The source locale of the project is not filled with text from another language.
     assert.deepEqual(loco.translations.get('Sale'), { en: 'untranslated', de: 'untranslated', fr: 'translated' });
     assert.equal(loco.assets.get('Sale').notes, 'Une transaction');
+    assert.deepEqual(loco.assets.get('Sale').tags, []);
+    assert.deepEqual(results, [{ key: 'Sale', action: 'created', locales: [] }]);
+  });
+
+  it('sends back a translation made between the import of a new key and the save of its note', async () => {
+    // A bot translates German as soon as the key exists, before the note is saved.
+    const loco = fakeLoco({}, { afterImport: (translations) => { translations.de = 'translated'; } });
+    const results = await run(loco, { Sale: { note: 'Une transaction', retranslate: 2 } }, { locale: 'fr' });
+
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'untranslated', de: 'fuzzy', fr: 'translated' });
+    assert.deepEqual(loco.assets.get('Sale').tags, ['retranslate-2']);
+    assert.deepEqual(results, [{ key: 'Sale', action: 'created', locales: ['de'] }]);
+  });
+
+  it('never sends back the text in the locale of the source file', async () => {
+    const loco = fakeLoco({ Sale: { notes: 'Old', locales: { en: 'translated', de: 'translated', fr: 'translated' } } });
+    await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr', retranslate: 'untranslate' });
+
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'translated', de: 'untranslated', fr: 'translated' });
   });
 
   it('repairs a key that was added in another locale but did not get its note', async () => {
@@ -175,7 +198,7 @@ describe('syncContext', () => {
     const results = await run(loco, { Sale: { note: 'Une transaction' } }, { locale: 'fr' });
 
     assert.equal(loco.assets.get('Sale').notes, 'Une transaction');
-    assert.equal(loco.translations.get('Sale').de, 'fuzzy');
+    assert.deepEqual(loco.translations.get('Sale'), { en: 'untranslated', de: 'fuzzy', fr: 'translated' });
     assert.equal(results[0].action, 'note-updated');
   });
 
